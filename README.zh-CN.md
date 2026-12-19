@@ -33,7 +33,7 @@ Codex 首次审查完整差异，后续推送时检查增量。在这个[示例 
 >
 > **已修复 · [`33333333`](docs/review-example.md#修复提交)**　遇到空列表时，函数会在执行除法前返回 `None`。
 
-默认只生成**本地 Markdown 报告**。开启[自动发布](docs/configuration.md#自动审查与发布)后，每个 PR 或 MR 保留一条汇总评论，具体问题标在对应代码行。确认修复后，Bot 在原行内评论中写明提交和依据，权限允许时自动解决讨论。
+默认只生成**本地 Markdown 报告**。开启[自动发布](docs/configuration.md#自动审查与发布)后，每个 PR 或 MR 保留一条汇总评论，具体问题标在对应代码行。确认修复后，Bot 在原行内评论中写明提交和依据，权限允许时自动解决讨论。每个仓库还可以通过 `features` 列表按需组合能力，例如[自动处理 Issue](docs/configuration.md#自动处理-issue)（`"issues"`）与按项目隔离的[飞书 / Lark 互动卡片通知](docs/configuration.md#飞书通知)（`"feishu"`）。
 
 ## 快速开始
 
@@ -45,7 +45,7 @@ https://github.com/parallelarc/review-bot
 
 按 INSTALL.md 操作。只接入我给的仓库。
 保留已有配置和数据。
-新仓库跳过草稿，只做静态审查。
+新仓库跳过草稿，暂不配置测试命令。
 报告保存在本地，不发布评论。
 不要在聊天中索要密钥。
 逐个验证仓库，告诉我报告保存在哪里。
@@ -85,7 +85,7 @@ Codex 使用 [review-agent 技能](https://github.com/openai/codex/blob/6b5312b8
 <details>
 <summary><strong>能否只运行测试，不发布评论？</strong></summary>
 
-可以。默认只做静态审查。[容器测试](docs/checks.md)和评论发布可独立开启。测试会执行目标仓库的代码，测试调度进程需要 Docker 引擎权限。请只对可信仓库启用测试。
+可以。[容器测试](docs/checks.md)（在 `checks.toml` 按仓库配置）和评论发布可独立开启。未在 `checks.toml` 配置测试的仓库审查时不执行代码。测试会通过独立调度进程在断网临时容器中执行目标仓库的代码，请只对可信仓库配置测试。
 
 </details>
 

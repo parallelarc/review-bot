@@ -33,7 +33,7 @@ Codex reviews the full diff, then checks new commits against earlier findings. I
 >
 > **Fixed in [`33333333`](docs/review-example.md#修复提交)** · The new guard returns `None` before division.
 
-By default, you get a **local Markdown report**. With [publishing enabled](docs/configuration.md#自动审查与发布), the bot updates one summary per PR or MR. It records verified fixes in the original inline comments and resolves threads when permitted.
+By default, you get a **local Markdown report**. With [publishing enabled](docs/configuration.md#自动审查与发布), the bot updates one summary per PR or MR. It records verified fixes in the original inline comments and resolves threads when permitted. Each repository can also combine optional `features` in `projects.toml`—including [autonomous issue handling](docs/configuration.md#自动处理-issue) (`"issues"`) and per-project [Feishu / Lark interactive cards](docs/configuration.md#飞书通知) (`"feishu"`).
 
 ## Quick start
 
@@ -45,9 +45,9 @@ https://github.com/parallelarc/review-bot
 
 Follow INSTALL.md. Only add repos I list.
 Keep existing data and settings.
-For new repos, skip drafts and use
-static review. Save reports locally
-without posting comments.
+For new repos, skip drafts and do not
+configure test commands. Save reports
+locally without posting comments.
 Never ask for secrets in chat.
 Verify each repo and show report paths.
 ```
@@ -86,7 +86,7 @@ Public GitHub repositories allow anonymous reads. Private GitHub repositories an
 <details>
 <summary><strong>Can I run tests without posting comments?</strong></summary>
 
-Yes. Reviews are static by default. [Container tests](docs/checks.md) and comment publishing are separate options. Tests run code from the reviewed repository and the test broker needs Docker engine access. Enable tests only for trusted repositories.
+Yes. [Container tests](docs/checks.md) (configured per repository in `checks.toml`) and comment publishing are independent options. Repositories without an entry in `checks.toml` skip executing code during review. Tests run code from the reviewed repository in network-disabled disposable containers managed by the privileged broker. Enable tests only for trusted repositories.
 
 </details>
 

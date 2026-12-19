@@ -8,6 +8,7 @@ from collections import OrderedDict
 from review_bot import paths
 
 log = logging.getLogger("review")
+EXECUTION_LOCK = threading.Lock()
 
 
 def rotation_path(project):

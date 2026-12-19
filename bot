@@ -15,6 +15,10 @@ usage() {
 ./bot doctor                  检查 Docker 和 Compose 功能
 ./bot init                    创建缺少的空配置并检查文件权限
 ./bot token github|gitlab ID  从标准输入添加单个仓库令牌
+./bot feishu app-id|app-secret|receive-id github|gitlab ID
+                              从标准输入添加单个仓库的飞书配置
+./bot prepare ID SHA [PRIVATE_SITE]
+                              为指定提交准备可信锁定依赖（trusted-deps/）
 ./bot check                   构建镜像并检查登录、配置和仓库连接
 ./bot up                      通过检查后启动或更新服务
 ./bot status                  检查容器健康状态
@@ -48,16 +52,22 @@ initialize_file() {
     fi
 }
 
-add_token() {
-    [ "$#" -eq 2 ] && [ ! -t 0 ] || fail "用法见 INSTALL.md，仅从标准输入读取令牌。"
-    case "$1" in
-        github) prefix=GITHUB_TOKEN ;;
-        gitlab) prefix=GITLAB_BOT_TOKEN ;;
-        *) fail "请选择 github 或 gitlab。" ;;
-    esac
-    case "$2" in ''|0*|*[!0-9]*) fail "项目编号必须是正整数。" ;; esac
+initialize_dir() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        [ -d "$1" ] && [ ! -L "$1" ] || fail "$1 应为普通目录，请核对路径。"
+        printf '保留 %s/\n' "$1"
+    else
+        mkdir -m 0700 "$1"
+        printf '已创建 %s/\n' "$1"
+    fi
+}
+
+append_env_secret() {
+    key=$1
+    min_len=$2
+    max_len=$3
+    bad_chars=$4
     private_file .env
-    key=${prefix}_$2
     # Keep the duplicate check and append together across concurrent agents.
     mkdir .env.token.lock 2>/dev/null || fail "令牌导入锁不可用，请按 INSTALL.md 排查。"
     trap 'rmdir .env.token.lock' EXIT
@@ -70,14 +80,57 @@ add_token() {
         [ "$?" = 1 ] || fail "无法检查 .env 中的现有设置。"
     fi
     # macOS awk can truncate a record at a NUL and accept just the prefix.
-    LC_ALL=C tr '\000' '?' | LC_ALL=C awk -v key="$key" '
+    LC_ALL=C tr '\000' '?' | LC_ALL=C awk -v key="$key" -v min_len="$min_len" -v max_len="$max_len" -v bad="$bad_chars" '
         NR == 1 { token = $0 }
         END {
-            if (NR != 1 || length(token) < 16 || length(token) > 512 || token ~ /[^A-Za-z0-9_.-]/) exit 1
+            if (NR != 1 || length(token) < min_len || length(token) > max_len || token ~ bad) exit 1
             printf "\n%s=%s\n", key, token
         }
-    ' >>.env || fail "令牌必须是单行有效值，请检查输入文件和 .env 权限。"
+    ' >>.env || fail "值必须是单行有效内容，请检查输入文件和 .env 权限。"
     printf '已添加 %s\n' "$key"
+}
+
+add_token() {
+    [ "$#" -eq 2 ] && [ ! -t 0 ] || fail "用法见 INSTALL.md，仅从标准输入读取令牌。"
+    case "$1" in
+        github) prefix=GITHUB_TOKEN ;;
+        gitlab) prefix=GITLAB_BOT_TOKEN ;;
+        *) fail "请选择 github 或 gitlab。" ;;
+    esac
+    case "$2" in ''|0*|*[!0-9]*) fail "项目编号必须是正整数。" ;; esac
+    append_env_secret "${prefix}_$2" 16 512 '[^A-Za-z0-9_.-]'
+}
+
+add_feishu() {
+    [ "$#" -eq 3 ] && [ ! -t 0 ] || fail "用法见 docs/configuration.md，仅从标准输入读取飞书配置。"
+    case "$1" in
+        app-id)
+            prefix=FEISHU_APP_ID
+            min_len=6
+            max_len=128
+            bad='[^A-Za-z0-9_.-]'
+            ;;
+        app-secret)
+            prefix=FEISHU_APP_SECRET
+            min_len=16
+            max_len=512
+            bad='[^A-Za-z0-9_.-]'
+            ;;
+        receive-id)
+            prefix=FEISHU_RECEIVE_ID
+            min_len=1
+            max_len=254
+            bad='[^A-Za-z0-9_.@+-]'
+            ;;
+        *) fail "请选择 app-id、app-secret 或 receive-id。" ;;
+    esac
+    case "$2" in
+        github) suffix="GITHUB_$3" ;;
+        gitlab) suffix="$3" ;;
+        *) fail "请选择 github 或 gitlab。" ;;
+    esac
+    case "$3" in ''|0*|*[!0-9]*) fail "项目编号必须是正整数。" ;; esac
+    append_env_secret "${prefix}_${suffix}" "$min_len" "$max_len" "$bad"
 }
 
 require_options() {
@@ -109,13 +162,80 @@ status() {
         fail "容器尚未健康，请按 INSTALL.md 排查。"
 }
 
+prepare_deps() {
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || fail "用法：./bot prepare ID SHA [PRIVATE_SITE]"
+    pid=$1
+    sha=$2
+    case "$pid" in
+        github-*) num=${pid#github-} ;;
+        *) num=$pid ;;
+    esac
+    case "$num" in
+        ''|*[!0-9]*|0*) fail "项目编号应为正整数或 github-<正整数>。" ;;
+    esac
+    case "$sha" in
+        *[!0-9a-f]*) fail "提交 SHA 应为 40 位小写十六进制哈希。" ;;
+    esac
+    [ "${#sha}" -eq 40 ] || fail "提交 SHA 应为 40 位小写十六进制哈希。"
+    if [ -e .env ] || [ -L .env ]; then private_file .env; fi
+    check_compose prepare
+    if [ ! -e trusted-deps ] && [ ! -L trusted-deps ]; then
+        initialize_dir trusted-deps >/dev/null
+    fi
+    [ -d trusted-deps ] && [ ! -L trusted-deps ] || fail "trusted-deps 应为普通目录，请运行 ./bot init。"
+    if [ "$#" -eq 3 ]; then
+        priv_arg=$3
+        case "/$priv_arg/" in
+            */../*) fail "私有依赖目录不得包含上级目录引用：$3" ;;
+        esac
+        while [ "${#priv_arg}" -gt 1 ]; do
+            case "$priv_arg" in
+                */) priv_arg=${priv_arg%/} ;;
+                */.) priv_arg=${priv_arg%/.} ;;
+                *) break ;;
+            esac
+        done
+        [ -d "$priv_arg" ] && [ ! -L "$priv_arg" ] || fail "私有依赖目录应为普通目录：$3"
+        case "$priv_arg" in
+            /*) abs_priv=$priv_arg ;;
+            *) abs_priv="$(pwd -P)/$priv_arg" ;;
+        esac
+        sys_type=$(uname -s 2>/dev/null || echo unknown)
+        cur=""
+        old_ifs=$IFS
+        IFS=/
+        set -f
+        for seg in $abs_priv; do
+            case "$seg" in ''|'.') continue ;; esac
+            cur="${cur}/${seg}"
+            if [ -L "$cur" ]; then
+                if [ "$sys_type" = Darwin ] && { [ "$cur" = /var ] || [ "$cur" = /tmp ] || [ "$cur" = /etc ]; }; then
+                    continue
+                fi
+                set +f
+                IFS=$old_ifs
+                fail "私有依赖目录路径不得包含符号链接：$3"
+            fi
+        done
+        set +f
+        IFS=$old_ifs
+        priv=$(CDPATH='' cd -P "$priv_arg" && pwd) || fail "无法解析私有依赖目录：$3"
+        exec docker compose run --rm -v "${priv}:/private:ro" prepare "$pid" "$sha"
+    fi
+    exec docker compose run --rm prepare "$pid" "$sha"
+}
+
 case "${1:-help}" in
     init)
         [ "$#" -eq 1 ] || fail "请使用 ./bot init。"
         initialize_file .env
         initialize_file projects.toml
+        initialize_file checks.toml
+        initialize_dir trusted-deps
         exit 0 ;;
     token) shift; add_token "$@"; exit 0 ;;
+    feishu) shift; add_feishu "$@"; exit 0 ;;
+    prepare) shift; prepare_deps "$@"; exit 0 ;;
     help|-h|--help) usage; exit 0 ;;
     doctor|check|up|status) [ "$#" -eq 1 ] || fail "请运行 ./bot help 查看用法。" ;;
     *) usage >&2; exit 1 ;;
@@ -129,6 +249,14 @@ case "$1" in
 esac
 private_file .env
 private_file projects.toml
+if [ ! -e checks.toml ] && [ ! -L checks.toml ]; then
+    initialize_file checks.toml >/dev/null
+fi
+private_file checks.toml
+if [ ! -e trusted-deps ] && [ ! -L trusted-deps ]; then
+    initialize_dir trusted-deps >/dev/null
+fi
+[ -d trusted-deps ] && [ ! -L trusted-deps ] || fail "trusted-deps 应为普通目录，请运行 ./bot init。"
 
 docker compose build review-bot
 docker compose run --rm --no-deps -T --pull never review-bot --check ||

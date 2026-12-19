@@ -6,34 +6,64 @@ import os
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 import uuid
 
 from review_bot.paths import APP
 from review_bot.projects import Failure
+from review_bot.review.context import pack_commit
 
 DOCKER = "docker"
 BROKER = None
+BROKER_LOCK = threading.Lock()
 CONFIG = APP / "checks.toml"
+ACTIVE_PROFILES = None
+
+
+def load_config():
+    with CONFIG.open("rb") as file:
+        config = tomllib.load(file)
+    if not config:
+        return {}
+    enabled = config.get("enabled")
+    project_keys = [k for k in config if k != "enabled"]
+    if enabled is None:
+        if project_keys:
+            raise ValueError("legacy_checks_require_enabled_flag")
+        return {}
+    if type(enabled) is not bool:
+        raise ValueError("invalid_checks_enabled_flag")
+    if not enabled:
+        return {}
+    profiles = {}
+    for key in project_keys:
+        item = config[key]
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"use_uv_lock", "commands"}
+            or type(item["use_uv_lock"]) is not bool
+            or not isinstance(item["commands"], list)
+            or not item["commands"]
+            or not all(isinstance(c, str) and c.strip() for c in item["commands"])
+        ):
+            raise ValueError(f"Invalid checks for project {key}")
+        profiles[key] = item
+    return profiles
+
+
+def set_profiles(profiles):
+    global ACTIVE_PROFILES
+    ACTIVE_PROFILES = (
+        None if profiles is None else {str(k): v for k, v in profiles.items()}
+    )
 
 
 def local_checks(pid):
-    with CONFIG.open("rb") as file:
-        config = tomllib.load(file)
-    item = config.get(str(pid))
-    if item is None:
-        return None
-    if (
-        not isinstance(item, dict)
-        or set(item) != {"use_uv_lock", "commands"}
-        or type(item["use_uv_lock"]) is not bool
-        or not isinstance(item["commands"], list)
-        or not item["commands"]
-        or not all(isinstance(c, str) and c.strip() for c in item["commands"])
-    ):
-        raise ValueError(f"Invalid checks for project {pid}")
-    return item
+    if ACTIVE_PROFILES is not None:
+        return ACTIVE_PROFILES.get(str(pid))
+    return load_config().get(str(pid))
 
 
 def verify_inputs(source, digest):
@@ -192,7 +222,7 @@ def execute(image, archive, command, sha):
     }
 
 
-def verify(repo, pid, sha):
+def verify(repo, pid, sha, *, before_send=None):
     profile = local_checks(pid) if BROKER is not None else None
     if profile is None:
         return {"status": "未配置测试", "sha": sha}
@@ -204,23 +234,17 @@ def verify(repo, pid, sha):
             return {"status": "环境不可用", "sha": sha, "reason": "缺少有效的 uv.lock"}
         digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
     with tempfile.TemporaryFile() as archive:
-        # Include only this commit and its tree. Tests can inspect the actual Git HEAD.
-        objects = repo.git("ls-tree", "-r", "-t", "--format=%(objectname)", sha)
-        root = repo.git("rev-parse", sha + "^{tree}")
-        subprocess.run(
-            ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
-            input=(sha + "\n" + root + objects).encode(),
-            cwd=repo.repo,
-            stdout=archive,
-            stderr=subprocess.DEVNULL,
-            check=True,
-            timeout=90,
-        )
+        pack_commit(repo, sha, archive)
         request = json.dumps([pid, sha, digest]).encode()
-        socket.send_fds(BROKER, [request], [archive.fileno()])
-        result = json.loads(BROKER.recv(256 * 1024))
+        with BROKER_LOCK:
+            if before_send is not None:
+                before_send()
+            socket.send_fds(BROKER, [request], [archive.fileno()])
+            result = json.loads(BROKER.recv(256 * 1024))
         if "failure" in result:
             raise Failure(result["failure"])
+        if result.get("sha") != sha:
+            raise Failure("broker_response_mismatch")
         return result
 
 
@@ -239,11 +263,11 @@ def run_checks(pid, sha, digest, profile, archive):
     }
 
 
-def evidence(repo, pid, sha, base):
-    head = verify(repo, pid, sha)
+def evidence(repo, pid, sha, base, *, before_send=None):
+    head = verify(repo, pid, sha, before_send=before_send)
     if head["status"] == "失败" and sha != base:
         try:
-            head["comparison"] = verify(repo, pid, base)
+            head["comparison"] = verify(repo, pid, base, before_send=before_send)
         except (Failure, subprocess.SubprocessError, OSError):
             head["comparison"] = {"status": "基线验证不可用", "sha": base}
     return head

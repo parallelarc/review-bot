@@ -75,6 +75,7 @@ class Listener:
             project.policy.auto_review and project.policy.review_mrs == "all"
         )
         self.next_sync = 0
+        self.next_issue_sync = 0
         self.started = datetime.now(UTC)
         self.last_push = None
 
@@ -170,6 +171,18 @@ class Listener:
             len(state.get("deferred", {})),
         )
         self.next_sync = time.monotonic() + 300
+
+    def reconcile_issues(self):
+        from review_bot.issues import worker as issue_worker
+
+        try:
+            issue_worker.scan(self.project)
+        except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+            reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
+            self.log.warning(
+                "ISSUE_SCAN_FAILED project=%s reason=%s", self.project.id, reason
+            )
+        self.next_issue_sync = time.monotonic() + 300
 
     def subscribe(self, kind, query, iid=None):
         channel = (
@@ -309,7 +322,8 @@ class Listener:
             ):
                 raise Failure("authentication or project access failed")
             self.authenticated = True
-            self.subscribe("pipelines", PIPELINES % self.project.id)
+            if self.project.policy.auto_review or not self.project.policy.auto_issues:
+                self.subscribe("pipelines", PIPELINES % self.project.id)
         elif kind == "pipelines":
             if confirmed:
                 self.refresh("connect")
@@ -379,6 +393,13 @@ class Listener:
                     # A status-only change need not produce a diff or pipeline event.
                     self.refresh("status")
                     self.next_sync = now + 300
+            if (
+                self.project.policy.auto_issues
+                and self.authenticated
+                and not self.pending
+                and now >= self.next_issue_sync
+            ):
+                self.reconcile_issues()
             if (
                 self.authenticated
                 and not self.pending

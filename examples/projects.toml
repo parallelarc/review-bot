@@ -2,7 +2,8 @@
 [[projects]]
 path = "example-group/example-project"
 project_id = 12345
-auto_review = true
+# Enabled features for this repository. Available: "review", "issues", "feishu".
+features = ["review"]
 review_mrs = "all"
 publish = false
 
@@ -11,3 +12,10 @@ publish = false
 # By default, only same-repository branches are reviewed. To trust one
 # fork head, replace both the request number and the full commit SHA.
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
+
+# To combine review, autonomous issue solving (Developer role + api + write_repository)
+# and per-project Feishu / Lark interactive cards (credentials in .env suffix 12345):
+# features = ["review", "issues", "feishu"]
+# feishu_receive_id_type = "chat_id" # chat_id | open_id | user_id | union_id | email
+# feishu_review_mode = "issues"      # "issues" (default) | "all"
+# feishu_host = "open.feishu.cn"     # or "open.larksuite.com"

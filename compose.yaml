@@ -1,6 +1,6 @@
 services:
   review-bot:
-    image: local/review-bot:static
+    image: local/review-bot:latest
     pull_policy: build
     build:
       context: .
@@ -20,7 +20,7 @@ services:
       CODEX_HTTPS_PROXY: ${CODEX_HTTPS_PROXY:-}
       TZ: ${BOT_TZ:-UTC}
     tmpfs:
-      - /tmp:size=384m,mode=1777,nosuid,nodev
+      - /tmp:size=512m,mode=1777,nosuid,nodev
       - /home/review/.codex:size=96m,mode=1777,nosuid,nodev
     volumes:
       - type: bind
@@ -38,6 +38,21 @@ services:
         target: /home/review/.codex/auth.json
         read_only: true
         bind: {create_host_path: false}
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./checks.toml
+        target: /app/checks.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./trusted-deps
+        target: /app/trusted-deps
+        read_only: true
+        bind: {create_host_path: false}
       - ${BOT_DATA:-./state}:/home/review/Library/Application Support/gitlab-review-bot
       - ${BOT_LOGS:-./logs}:/home/review/Library/Logs/gitlab-review-bot
       - ./reports:/app/reports
@@ -50,3 +65,26 @@ services:
       timeout: 5s
       retries: 4
       start_period: 45s
+
+  prepare:
+    profiles: [tools]
+    image: local/review-bot:prepare
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: docker/Bot.Dockerfile
+      target: prepare
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: ${BOT_DATA:-./state}/git
+        target: /git
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./trusted-deps
+        target: /trusted-deps
+        bind: {create_host_path: false}

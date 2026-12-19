@@ -226,6 +226,59 @@ def translate(repo, name, line, source, target):
     return line + offset
 
 
+def resolve_locations(project, items, sha):
+    locations = {}
+    for f in items:
+        pos = None if f.fixed and f.sha != sha else f.line
+        if not f.deleted and f.sha != sha and not f.fixed:
+            pos = translate(Snapshot(project, f.sha, sha), f.file, f.line, f.sha, sha)
+        locations[f.key] = (
+            (sha if pos else f.sha, pos or f.line)
+            if not f.deleted
+            else (f.start, f.line)
+        )
+    return locations
+
+
+def summarize_findings(items, report, current_sha):
+    active = [f for f in items if not f.fixed]
+    high = [f for f in active if f.priority in ("P0", "P1")]
+    if high:
+        counts = "、".join(
+            f"{sum(f.priority == p for f in high)} 项 {p}"
+            for p in ("P0", "P1")
+            if any(f.priority == p for f in high)
+        )
+        headline = f"仍有 {counts}，建议修复后再合并"
+    elif active:
+        headline = f"尚有 {len(active)} 项建议待处理"
+    else:
+        headline = "未发现待处理的审查问题"
+    if "检查失败" in report.tests:
+        headline = "Docker 检查失败 · " + headline
+    elif "环境不可用" in report.tests:
+        headline = (
+            ("未执行测试" if not report.count else "仅静态审查，未执行测试")
+            + " · "
+            + headline
+        )
+    changes = [
+        f"{kind} {sum(f.kind == kind for f in report.changes)} 项"
+        for kind in ("新增", "已修复", "复发", "风险加重")
+        if any(f.kind == kind for f in report.changes)
+    ]
+    carried = sum(f.sha != current_sha for f in active)
+    if carried:
+        changes.append(f"沿用 {carried} 项")
+    delta = "，".join(changes) or "无新增问题"
+    mode = (
+        report.mode + "审查"
+        if report.mode in ("首次全量", "增量")
+        else report.mode
+    )
+    return active, high, headline, delta, mode
+
+
 class Plan:
     def __init__(self, project, iid, sha, path):
         self.project, self.iid, self.sha = project, str(int(iid)), sha
@@ -234,28 +287,14 @@ class Plan:
         self.series = reports(project, self.iid, sha, path)
         self.report = self.series[-1]
         self.github = project.policy.provider == "github"
-        self.root = f"https://{project.policy.host}/{project.policy.path}" + (
-            "" if self.github else "/-"
-        )
-        resource = "pull" if self.github else "merge_requests"
-        self.url = f"{self.root}/{resource}/{self.iid}"
+        self.root = project.policy.web_root
+        self.url = project.policy.request_url(self.iid)
         prefix = "pr-review" if self.github else "codex-mr-review"
         self.tag = f"{prefix}:{project.id}:{self.iid}"
         self.marker = f"<!-- {self.tag}:summary -->"
         latest = {f.key: f for r in self.series for f in r.changes}
         self.items = sorted(latest.values(), key=lambda f: (f.fixed, f.priority, f.key))
-        self.locations = {}
-        for f in self.items:
-            pos = None if f.fixed and f.sha != sha else f.line
-            if not f.deleted and f.sha != sha and not f.fixed:
-                pos = translate(
-                    Snapshot(project, f.sha, sha), f.file, f.line, f.sha, sha
-                )
-            self.locations[f.key] = (
-                (sha if pos else f.sha, pos or f.line)
-                if not f.deleted
-                else (f.start, f.line)
-            )
+        self.locations = resolve_locations(project, self.items, sha)
         self.summary()
 
     def thread_marker(self, f):
@@ -267,43 +306,9 @@ class Plan:
 
     def summary(self, threads=None, fallback=(), unresolved=(), *, legacy=False):
         threads = threads or {}
-        active = [f for f in self.items if not f.fixed]
-        high = [f for f in active if f.priority in ("P0", "P1")]
-        if high:
-            counts = "、".join(
-                f"{sum(f.priority == p for f in high)} 项 {p}"
-                for p in ("P0", "P1")
-                if any(f.priority == p for f in high)
-            )
-            headline = f"仍有 {counts}，建议修复后再合并"
-        elif active:
-            headline = f"尚有 {len(active)} 项建议待处理"
-        else:
-            headline = "未发现待处理的审查问题"
         r = self.report
-        if "检查失败" in r.tests:
-            headline = "Docker 检查失败 · " + headline
-        elif "环境不可用" in r.tests:
-            headline = (
-                ("未执行测试" if not r.count else "仅静态审查，未执行测试")
-                + " · "
-                + headline
-            )
-        changes = [
-            f"{kind} {sum(f.kind == kind for f in r.changes)} 项"
-            for kind in ("新增", "已修复", "复发", "风险加重")
-            if any(f.kind == kind for f in r.changes)
-        ]
-        carried = sum(f.sha != self.sha for f in active)
-        if carried:
-            changes.append(f"沿用 {carried} 项")
-        delta = "，".join(changes) or "无新增问题"
-        mode = r.mode + "审查" if r.mode in ("首次全量", "增量") else r.mode
-        compare = (
-            f"{self.root}/compare/{r.start}..{self.sha}"
-            if self.github
-            else f"{self.root}/compare/{r.start}...{self.sha}?straight=true"
-        )
+        _, _, headline, delta, mode = summarize_findings(self.items, r, self.sha)
+        compare = self.project.policy.compare_url(r.start, self.sha)
         lines = [
             f"### {headline}"
             if self.github and not legacy

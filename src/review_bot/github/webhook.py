@@ -24,13 +24,18 @@ def dispatch(routes, body, signature, event):
         return False
     if event == "pull_request":
         wake.set()
+    elif event == "issues" and policy.auto_issues:
+        wake.set()
     elif event in (
         "pull_request_review_comment",
         "pull_request_review",
         "issue_comment",
     ):
         pr = data.get("pull_request") or data.get("issue", {})
-        if event != "issue_comment" or "pull_request" in pr:
+        if event == "issue_comment" and "pull_request" not in pr:
+            if policy.auto_issues:
+                wake.set()
+        elif event != "issue_comment" or "pull_request" in pr:
             obj = data.get("comment") or data.get("review", {})
             log.info(
                 "PR_COMMENT project=%s #%d event=%s id=%d action=%r",

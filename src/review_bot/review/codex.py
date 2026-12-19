@@ -3,9 +3,7 @@
 import hashlib
 import json
 import logging
-import os
 import subprocess
-import tempfile
 from pathlib import Path
 
 log = logging.getLogger("review")
@@ -80,61 +78,17 @@ def review_prompt(data):
 
 
 def run_codex(data):
+    # Keep import local so docker/Bot.Dockerfile's standalone skill stage can import constants from codex.py.
+    from review_bot import runner
+
     prompt = review_prompt(data)
     log.info(
         "REVIEW_SKILL openai/codex review-agent rev=%s effort=%s", SKILL_REV, EFFORT
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        output = Path(tmp) / "review.json"
-        schema = Path(tmp) / "schema.json"
-        schema.write_text(json.dumps(SCHEMA))
-        cmd = [
-            "codex",
-            "exec",
-            "--ephemeral",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "--disable",
-            "shell_tool",
-            "--disable",
-            "plugins",
-            "--disable",
-            "apps",
-            "--disable",
-            "multi_agent",
-            "-c",
-            'web_search="disabled"',
-            "-c",
-            f'model_reasoning_effort="{EFFORT}"',
-            "--output-schema",
-            str(schema),
-            "-o",
-            str(output),
-            "-",
-        ]
-        # No GitLab token, project config, or developer worktree in the review process.
-        env = {
-            key: os.environ[key]
-            for key in ("HOME", "USER", "PATH")
-            if key in os.environ
-        }
-        if proxy := os.environ.get("CODEX_HTTPS_PROXY"):
-            env["HTTPS_PROXY"] = proxy
-        subprocess.run(
-            cmd,
-            cwd=tmp,
-            env=env,
-            input=prompt,
-            text=True,
-            timeout=900,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        body = output.read_text().strip()
-        if not body:
-            raise ReviewError("empty_output")
-        return json.loads(body)
+    return runner.run_structured(
+        prompt,
+        SCHEMA,
+        effort=EFFORT,
+        error_cls=ReviewError,
+        empty_error="empty_output",
+    )

@@ -12,6 +12,7 @@ from websockets.exceptions import WebSocketException
 
 from review_bot.github import webhook
 from review_bot.gitlab import listener as gitlab_listener
+from review_bot.issues import worker as issue_worker
 from review_bot.paths import DATA, LOG
 from review_bot.projects import Failure
 from review_bot.review import worker
@@ -27,9 +28,10 @@ def listen(policy, wake):
         try:
             project = policy.resolve()
             log.info(
-                "CONNECT path=%s project=%s review=%s",
+                "CONNECT path=%s project=%s features=%s review=%s",
                 policy.label,
                 project.id,
+                ",".join(policy.features) or "none",
                 policy.review_mrs if policy.auto_review else "off",
             )
             if policy.provider == "github":
@@ -85,14 +87,17 @@ def run(policies):
     log.addHandler(console)
     log.setLevel(logging.INFO)
     log.info(
-        "START projects=%d queue_only=%d publishing_projects=%d",
+        "START projects=%d queue_only=%d publishing_projects=%d issue_projects=%d",
         len(policies),
         sum(p.publish == "queue" for p in policies),
         sum(bool(p.publish) and p.publish != "queue" for p in policies),
+        sum(p.auto_issues for p in policies),
     )
     wakes = {p.label: threading.Event() for p in policies}
     webhook.start(policies, wakes)
     worker.start()
+    if any(p.auto_issues for p in policies):
+        issue_worker.start()
     threads = [
         threading.Thread(
             target=listen,

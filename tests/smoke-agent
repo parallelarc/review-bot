@@ -1,0 +1,128 @@
+#!/bin/sh
+# Live canary test: run a real 1-turn Codex issue-agent task inside the exact
+# hardened disposable container used in production (requires Docker + Codex login).
+set -eu
+CDPATH='' cd -P "$(dirname "$0")/.."
+
+AUTH_FILE="${CODEX_AUTH_FILE:-$HOME/.codex/auth.json}"
+[ -f "$AUTH_FILE" ] || { echo "Missing Codex login file: $AUTH_FILE" >&2; exit 1; }
+
+if [ "${1:-}" = "--build" ]; then
+    docker build --target base -t local/mr-test-base:1 docker
+    docker build --target bot -f docker/Bot.Dockerfile -t local/review-bot:latest .
+fi
+docker image inspect local/mr-test-base:1 >/dev/null 2>&1 ||
+    docker build --target base -t local/mr-test-base:1 docker
+docker image inspect local/review-bot:latest >/dev/null 2>&1 ||
+    docker build --target bot -f docker/Bot.Dockerfile -t local/review-bot:latest .
+
+PROXY="${CODEX_HTTPS_PROXY:-}"
+if [ -z "$PROXY" ] && [ -f .env ]; then
+    PROXY=$(LC_ALL=C awk -F= '/^[[:space:]]*CODEX_HTTPS_PROXY=/{sub(/^[^=]*=/,""); print; exit}' .env || true)
+fi
+
+SCRIPT=$(cat <<'PY'
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+from review_bot.issues import agent, workspace
+from review_bot.review import checks
+from review_bot.review.context import Snapshot
+
+auth_bytes = sys.stdin.buffer.read()
+if not auth_bytes.strip():
+    raise SystemExit("Empty Codex auth file")
+
+proxy = os.environ.get("SMOKE_PROXY", "").strip()
+
+print("[1/4] Running offline disposable container self-check...", flush=True)
+agent.run_self_check()
+print("      OK: self-check passed", flush=True)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    seed = root / "seed"
+    seed.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Smoke",
+        "GIT_AUTHOR_EMAIL": "smoke@example.local",
+        "GIT_COMMITTER_NAME": "Smoke",
+        "GIT_COMMITTER_EMAIL": "smoke@example.local",
+    }
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=seed, env=git_env, check=True)
+    (seed / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (seed / "test_calc.py").write_text(
+        "import unittest\nfrom calc import add\n\n"
+        "class TestCalc(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=seed, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "seed"], cwd=seed, env=git_env, check=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+
+    image = agent.agent_image_for(None, None)
+    print(f"[2/4] Launching live Codex agent in disposable container ({image[:19]})...", flush=True)
+    payload = {
+        "repository": "smoke/calc",
+        "platform": "github",
+        "issue_number": 1,
+        "default_branch": "main",
+        "base_sha": base_sha,
+        "clarification_round": 0,
+        "max_clarification_rounds": 3,
+        "title": "Fix add() in calc.py",
+        "body": "calc.add(a, b) currently subtracts instead of adding. Fix it and run `python -m unittest` to confirm.",
+        "comments": [],
+        "check_commands": ["python -m unittest"],
+    }
+    dummy_project = SimpleNamespace(
+        id="smoke", policy=SimpleNamespace(cards_dir="docs/cards")
+    )
+    snap = Snapshot(dummy_project)
+    snap.repo = seed
+    with tempfile.TemporaryFile() as pack:
+        workspace.pack_commit(snap, base_sha, pack)
+        outcome = agent.execute_agent(image, pack, payload, auth_bytes, base_sha, proxy=proxy)
+
+    result = outcome["result"]
+    print(f"[3/4] Agent finished: decision={result['decision']} files={outcome['files']}", flush=True)
+    if result["decision"] != "implement":
+        raise SystemExit(f"Expected decision='implement', got {result!r}")
+
+    bot = {"name": "Smoke Bot", "login": "smoke-bot", "id": 1}
+    with workspace.candidate_commit(
+        snap, base_sha, outcome["patch"], result["commit_message"], bot
+    ) as (candidate, commit_sha, changed):
+        print(
+            f"[4/4] Verifying applied commit {commit_sha[:12]} ({changed}) in isolated test container...",
+            flush=True,
+        )
+        with tempfile.TemporaryFile() as test_pack:
+            workspace.pack_commit(candidate, commit_sha, test_pack)
+            test_pack.seek(0)
+            proof = checks.run_checks(
+                "smoke",
+                commit_sha,
+                None,
+                {"use_uv_lock": False, "commands": ["python -m unittest"]},
+                test_pack,
+            )
+        if proof.get("status") != "通过":
+            raise SystemExit(f"Isolated container test failed: {proof!r}")
+print("SMOKE_AGENT_OK: full native Codex tool execution verified!", flush=True)
+PY
+)
+
+# Run inside the bot image's Python 3.12 with only the Docker socket + auth file streamed via stdin.
+docker run --rm -i \
+    -v /var/run/docker.sock:/var/run/docker.sock:ro \
+    -e "SMOKE_PROXY=$PROXY" \
+    --entrypoint python \
+    local/review-bot:latest -c "$SCRIPT" < "$AUTH_FILE"

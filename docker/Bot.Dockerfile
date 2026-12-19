@@ -1,7 +1,11 @@
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS base
 FROM base AS cli
 COPY docker/install_codex.py /tmp/
-RUN --mount=type=cache,id=review-bot-cli,target=/var/cache/review-cli python /tmp/install_codex.py && codex --version
+RUN --mount=type=cache,id=review-bot-cli,target=/var/cache/review-cli python /tmp/install_codex.py && \
+    /usr/local/lib/codex/bin/codex --version && \
+    /usr/local/lib/codex/codex-path/rg --version && \
+    test -x /usr/local/lib/codex/bin/codex-code-mode-host && \
+    test -x /usr/local/lib/codex/codex-resources/bwrap
 
 FROM base AS skill
 COPY docker/install_skill.py src/review_bot/review/codex.py /tmp/
@@ -30,7 +34,8 @@ USER 65534:65534
 CMD ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
 
 FROM dependencies AS runtime
-COPY --from=cli /usr/local/bin/codex /usr/local/bin/
+COPY --from=cli /usr/local/lib/codex /usr/local/lib/codex
+ENV PATH="/usr/local/lib/codex/bin:/usr/local/lib/codex/codex-path:${PATH}"
 
 FROM base AS engine
 ARG TARGETARCH
@@ -41,18 +46,13 @@ RUN case "$TARGETARCH" in \
     python -c "import urllib.request; urllib.request.urlretrieve('https://download.docker.com/linux/debian/dists/bookworm/pool/stable/${TARGETARCH}/docker-ce-cli_29.9.3-1~debian.12~bookworm_${TARGETARCH}.deb','/tmp/cli.deb')" && \
     echo "$sum  /tmp/cli.deb" | sha256sum -c - && dpkg-deb -x /tmp/cli.deb /out
 
-FROM runtime AS app
+FROM runtime AS bot
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/review USER=review
 # Enforce traversal permissions on the image, independent of host UID mapping.
 RUN install -d -m 0710 -g 65531 "$HOME"
 COPY --from=skill /usr/local/share/review-bot/ /usr/local/share/review-bot/
+COPY --from=engine /out/usr/bin/docker /usr/local/bin/
+COPY --chmod=0555 docker/Deps.Dockerfile docker/Agent.Dockerfile ./docker/
 COPY src/review_bot/ ./review_bot/
 RUN chmod -R a=rX ./review_bot
 ENTRYPOINT ["python", "-m", "review_bot"]
-
-FROM app AS checks
-COPY --from=engine /out/usr/bin/docker /usr/local/bin/
-COPY --chmod=0555 docker/Deps.Dockerfile ./docker/
-ENV REVIEW_BOT_CHECKS=1
-
-FROM app AS bot

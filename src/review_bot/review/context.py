@@ -1,6 +1,7 @@
 """Build read-only inputs from Git objects, never from the developer's checkout."""
 
 import base64
+import fcntl
 import os
 import posixpath
 import re
@@ -9,6 +10,55 @@ from pathlib import PurePosixPath
 
 from review_bot.paths import DATA
 from review_bot.projects import Failure, bot_token
+
+
+def git_auth_env(project):
+    host = project.policy.host
+    if project.policy.provider == "github":
+        username, token = "x-access-token", project.token
+    else:
+        username, token = "oauth2", bot_token(project.id)
+    extra = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.followRedirects",
+        "GIT_CONFIG_VALUE_0": "false",
+    }
+    if token:
+        auth = base64.b64encode(f"{username}:{token}".encode()).decode()
+        extra.update(
+            GIT_CONFIG_COUNT="2",
+            GIT_CONFIG_KEY_1=f"http.https://{host}/.extraHeader",
+            GIT_CONFIG_VALUE_1="Authorization: Basic " + auth,
+        )
+    return extra
+
+
+def pack_commit(repo_wrapper, sha, out_file):
+    """Pack a single commit and its superproject tree/blobs (excluding mode 160000 submodule gitlinks)."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise Failure("invalid_commit_sha")
+    tree_entries = repo_wrapper.git(
+        "ls-tree", "-r", "-t", "--format=%(objectmode) %(objectname)", sha
+    )
+    objects = "".join(
+        line.split(" ", 1)[1] + "\n"
+        for line in tree_entries.splitlines()
+        if " " in line and not line.startswith("160000 ")
+    )
+    root = repo_wrapper.git("rev-parse", sha + "^{tree}")
+    out_file.seek(0)
+    out_file.truncate(0)
+    subprocess.run(
+        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
+        input=(sha + "\n" + root + objects).encode("utf-8"),
+        cwd=repo_wrapper.repo,
+        stdout=out_file,
+        stderr=subprocess.DEVNULL,
+        check=True,
+        timeout=90,
+    )
+    out_file.flush()
+    out_file.seek(0)
 
 
 def imported_files(text, tree):
@@ -37,43 +87,31 @@ class Snapshot:
         self.cards_prefix = project.policy.cards_dir.removesuffix("/") + "/"
         self.repo = DATA / "git" / f"{project.id}.git"
         self.repo.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not (self.repo / "HEAD").exists():
-            self.git("init", "--bare", "-q")
-        missing = []
-        for sha in dict.fromkeys(commits):
+        unique_commits = list(dict.fromkeys(commits))
+        for sha in unique_commits:
             if not re.fullmatch("[a-f0-9]{40}", sha):
                 raise Failure("invalid commit")
-            if not (self.repo / "refs/snapshots" / sha).exists():
-                missing.append(f"{sha}:refs/snapshots/{sha}")
-        if missing:
-            host = project.policy.host
-            remote = f"https://{host}/{project.policy.path}.git"
-            if project.policy.provider == "github":
-                username, token = "x-access-token", project.token
-            else:
-                username, token = "oauth2", bot_token(project.id)
-            extra = {
-                "GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "http.followRedirects",
-                "GIT_CONFIG_VALUE_0": "false",
-            }
-            if token:
-                auth = base64.b64encode(f"{username}:{token}".encode()).decode()
-                extra.update(
-                    GIT_CONFIG_COUNT="2",
-                    GIT_CONFIG_KEY_1=f"http.https://{host}/.extraHeader",
-                    GIT_CONFIG_VALUE_1="Authorization: Basic " + auth,
+        with (self.repo / ".fetch.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not (self.repo / "HEAD").exists():
+                self.git("init", "--bare", "-q")
+            missing = [
+                f"{sha}:refs/snapshots/{sha}"
+                for sha in unique_commits
+                if not (self.repo / "refs/snapshots" / sha).exists()
+            ]
+            if missing:
+                remote = f"https://{project.policy.host}/{project.policy.path}.git"
+                self.git(
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--depth=1",
+                    "--no-recurse-submodules",
+                    remote,
+                    *missing,
+                    extra=git_auth_env(project),
                 )
-            self.git(
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--depth=1",
-                "--no-recurse-submodules",
-                remote,
-                *missing,
-                extra=extra,
-            )
 
     def git(self, *args, extra=None):
         return subprocess.run(

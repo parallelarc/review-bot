@@ -115,7 +115,7 @@ class Review(unittest.TestCase):
         self.assertEqual(self.model.call_count, 2)
 
     def test_push_during_checks_stops_model_call(self):
-        def push(*args):
+        def push(*args, **_kwargs):
             self.project.require_head.assert_called_once_with("1", FIRST)
             self.project.require_head.side_effect = Failure("superseded_head")
             return {"sha": FIRST, "status": "通过"}

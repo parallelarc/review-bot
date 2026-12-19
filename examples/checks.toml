@@ -1,5 +1,8 @@
-# Only used with compose.checks.yaml. Each command runs in a fresh test container.
+# Optional per-repository test commands. Each command runs in a fresh network-disabled container.
+# Set enabled = true explicitly to opt in to executing repository test code.
 # Use trusted commands and enable only for repositories you trust.
+enabled = true
+
 [12345]
 use_uv_lock = false
 commands = ["python -m unittest discover -s tests"]
